@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+out/
+cache/
+broadcast/
+deployments/
+.env
+*.log
+.anvil.pid

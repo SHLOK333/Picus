@@ -1,0 +1,8 @@
+{
+  "bare_engine_poke_transition": "170892",
+  "defensive_swap_no_transition": "96738",
+  "normal_swap_cold_first_ever": "268595",
+  "normal_swap_warm_steady_state": "96691",
+  "rejected_swap": "57415",
+  "state_transition_swap": "320482"
+}
