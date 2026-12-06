@@ -1,7 +1,7 @@
 {
-  "name": "conditional-liquidity",
+  "name": "picus",
   "version": "0.1.0",
-  "description": "Conditional Liquidity Functions - stateful, market-reactive liquidity strategies compiled onto 1inch SwapVM/Aqua and Uniswap v4",
+  "description": "Uniswap v4 conditional-liquidity hook with market-reactive strategies; optional 1inch SwapVM integration",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -22,6 +22,7 @@
     "tsx": "4.19.2",
     "vitest": "2.1.8",
     "viem": "2.21.54",
+    "vite": "5.4.21",
     "@types/node": "22.10.1"
   },
   "resolutions": {
@@ -29,6 +30,9 @@
   },
   "scripts": {
     "build": "forge build",
+    "web:dev": "vite --host 127.0.0.1",
+    "web:build": "vite build",
+    "web:preview": "vite preview --host 127.0.0.1",
     "test": "forge test",
     "test:compiler": "vitest run",
     "test:all": "forge test && vitest run",
@@ -36,6 +40,7 @@
     "test:fork:aqua": "forge test --match-path \"test/fork/AquaSwapVMMainnetFork.t.sol\" -vv",
     "compile": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "fmt": "forge fmt",
     "fmt:check": "forge fmt --check",
     "snapshot": "forge snapshot"
