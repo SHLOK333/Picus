@@ -6,6 +6,76 @@ size when volatility spikes, and restore it only after volatility has stayed low
 the strategy before each swap, enforces an effective-liquidity cap, and can apply a dynamic-fee
 override.
 
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph AUTHORING["Strategy authoring and compilation"]
+    CLF["CLF strategy source<br/>examples/*.clf"] --> CLI["Compiler CLI<br/>src/cli.ts"]
+    CLI --> Lexer["Lexer<br/>source to tokens"]
+    Lexer --> Parser["Parser<br/>tokens to AST"]
+    Parser --> Semantics["Semantic analysis<br/>AST to validated IR"]
+    Semantics --> Optimizer["Optimizer<br/>optional IR simplification"]
+    Optimizer --> Encoder["RuleProgram backend<br/>bytecode and deterministic hash"]
+  end
+
+  subgraph SHARED["Shared on-chain strategy runtime"]
+    Maker["Maker or deployment script"]
+    Validator["StrategyValidator<br/>token, bounds, and program checks"]
+    Registry["ConditionalLiquidityRegistry<br/>strategy definitions, rule bytes,<br/>runtime state, activation, authority"]
+    Oracle["MarketStateProvider<br/>current market snapshot"]
+    Engine["ConditionalLiquidityEngine<br/>preview and poke"]
+    Rules["RuleEngineLib and RuleProgram<br/>pure state transition and config"]
+
+    Maker -->|"register order and rule program"| Registry
+    Encoder -->|"compiled rule bytes"| Registry
+    Registry -->|"validate inputs"| Validator
+    Registry -->|"read state and rules"| Engine
+    Oracle -->|"market state"| Engine
+    Engine -->|"evaluate"| Rules
+    Rules -->|"next state and liquidity config"| Engine
+    Engine -->|"commitState: engine only"| Registry
+  end
+
+  subgraph EXECUTION["Execution backends"]
+    subgraph V4["Uniswap v4 backend"]
+      Caller["Swap caller"] --> PoolManager["Uniswap v4 PoolManager"]
+      PoolManager -->|"beforeSwap callback"| Hook["ConditionalLiquidityHook<br/>validate cap and return fee override"]
+      Hook -. "uses pool-to-strategy binding" .-> Adapter["HookStrategyAdapter<br/>pool ID, strategy ID, side limits"]
+      Hook -->|"active state and prior mode"| Registry
+      Hook -->|"advance strategy with poke"| Engine
+      Hook -->|"allow, revert over-cap swap,<br/>or return dynamic-fee override"| PoolManager
+    end
+
+    subgraph SWAPVM["1inch Aqua and SwapVM backend"]
+      Aqua["Aqua-backed order"] --> VM["SwapVM execution"]
+      VM --> Balances["DynamicBalances<br/>load order balances"]
+      Balances --> Curve["XYCSwap<br/>calculate trade amounts"]
+      Curve --> Extruction["ConditionalLiquidityExtruction<br/>enforce cap and spread"]
+      Extruction -->|"quote uses preview;<br/>swap uses poke"| Engine
+      Extruction -->|"updated registers or revert"| VM
+    end
+  end
+
+  subgraph APP["Wallet app and verification"]
+    Browser["Vite dashboard<br/>web/main.ts and viem"]
+    Wallet["Injected EIP-1193 wallet<br/>Sepolia signer"]
+    RPC["Sepolia JSON-RPC"]
+    SwapTest["PoolSwapTest helper<br/>demo/test router"]
+    Tokens["ERC-20 tokens"]
+    Browser -->|"read pool and strategy state"| RPC
+    RPC --> Hook
+    RPC --> Tokens
+    Browser <-->|"connect and sign"| Wallet
+    Wallet -->|"approve tokens and submit swap"| SwapTest
+    SwapTest --> PoolManager
+    Vitest["Vitest<br/>compiler and golden tests"] --> Encoder
+    Foundry["Foundry<br/>unit and integration tests"] --> Engine
+    Reference["Python reference engine"] --> Vectors["Differential vectors"]
+    Vectors -. "compare behavior" .-> Rules
+  end
+```
+
 **Uniswap v4 is the primary execution venue and focus of this repository.** The 1inch Aqua/SwapVM
 backend is an additional integration that reuses the same strategy engine; it is not required to
 build, test, or use the Uniswap hook.
@@ -107,6 +177,24 @@ website):
 cast wallet import sepolia-demo
 $env:SEPOLIA_RPC_URL = "https://your-sepolia-rpc"
 forge script script/DeployUniswapHook.s.sol:DeployUniswapHook --rpc-url $env:SEPOLIA_RPC_URL --account sepolia-demo --broadcast
+```
+
+### Minimal deployment with an existing PoolManager
+
+Use `script/DeployUniswapHookMinimal.s.sol` when deploying against an existing PoolManager and
+already-deployed tokens and market-state provider. Set `POOL_MANAGER`, `TOKEN0`, `TOKEN1`,
+`MARKET_STATE_PROVIDER`, and the two base-liquidity limits (raw token units) in `.env`. The token
+addresses must be sorted (`TOKEN0 < TOKEN1`). This deploys the validator, registry, engine, and hook,
+then initializes a new hook-enabled pool and registers the sample strategy. It does not deploy a
+PoolManager, tokens, test routers, or liquidity. Add liquidity separately, and ensure the market
+state provider can return state for the printed strategy ID.
+
+The legacy PoolManager compiler artifact comes from an unreferenced test-only helper. Exclude it
+with `--skip test` rather than deleting or moving the test helper:
+
+```powershell
+forge build --skip test
+forge script script/DeployUniswapHookMinimal.s.sol:DeployUniswapHookMinimal --rpc-url $env:SEPOLIA_RPC_URL --account sepolia-demo --broadcast --skip test
 ```
 
 The deployment logs the hook, PoolManager, PoolSwapTest, tokens, pool ID, and strategy ID. If

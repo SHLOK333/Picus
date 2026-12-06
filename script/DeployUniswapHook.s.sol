@@ -53,12 +53,12 @@ contract DeployUniswapHook is Script {
         external
         returns (IPoolManager manager, ConditionalLiquidityHook hook, PoolId poolId, bytes32 strategyId, address token0, address token1)
     {
-        address owner = vm.envOr("OWNER", msg.sender);
-        address maker = vm.envOr("MAKER", msg.sender);
-        require(owner == msg.sender, "OWNER must match the broadcast signer");
-        require(maker == msg.sender, "MAKER must match the broadcast signer");
-
         vm.startBroadcast();
+        (, address broadcaster,) = vm.readCallers();
+        address owner = vm.envOr("OWNER", broadcaster);
+        address maker = vm.envOr("MAKER", broadcaster);
+        require(owner == broadcaster, "OWNER must match the broadcast signer");
+        require(maker == broadcaster, "MAKER must match the broadcast signer");
 
         string memory configuredManagerText = vm.envOr("POOL_MANAGER", string(""));
         address configuredManager = bytes(configuredManagerText).length == 0 ? address(0) : vm.parseAddress(configuredManagerText);
