@@ -1,237 +1,234 @@
-# Picus
+<div align="center">
 
-Conditional Liquidity is a Uniswap v4 hook that applies stateful, market-reactive liquidity
-strategies to swaps. Liquidity providers can define strategies such as “reduce the allowed swap
-size when volatility spikes, and restore it only after volatility has stayed low.” The hook checks
-the strategy before each swap, enforces an effective-liquidity cap, and can apply a dynamic-fee
-override.
+# PICUS
 
-## Architecture
+### MARKET SHOCKS. STRATEGY RESPONDS.
+
+**A programmable risk layer for Uniswap v4 swaps.**
+
+Liquidity rules are compiled, registered onchain, and enforced at execution time. When the market
+changes, the strategy changes the amount a trade may use and the fee it pays.
+
+`CLF COMPILER` &nbsp; / &nbsp; `SHARED RULE ENGINE` &nbsp; / &nbsp; `UNISWAP V4 HOOK`
+
+</div>
+
+---
+
+## The idea
+
+Most liquidity controls are static. Picus makes them conditional: a maker describes a strategy in
+Conditional Liquidity Functions (CLF), and the same strategy engine can enforce it through a
+Uniswap v4 hook or an optional 1inch Aqua/SwapVM integration.
+
+The included **Volatility Shield** has a hysteresis band. A sharp volatility increase immediately
+shrinks the permitted trade size; liquidity returns only after a sustained calm period. Different
+entry and exit thresholds help prevent rapid mode-flipping around a single boundary.
+
+| State | Trigger | Liquidity | Spread |
+| --- | --- | ---: | ---: |
+| `NORMAL` | Starting state | 100% | 20 bps |
+| `DEFENSIVE` | Volatility reaches 50% | 25% | 90 bps |
+| `RECOVERY` | Volatility stays below 30% for 10 minutes | 50% | 50 bps |
+| `NORMAL` | Recovery lasts 10 minutes | 100% | 20 bps |
+
+If volatility reaches 50% during recovery, the strategy immediately returns to `DEFENSIVE`.
+
+```text
+NORMAL ── volatility >= 50% ──▶ DEFENSIVE
+  ▲                                  │
+  │                                  │ volatility < 30% for 10 min
+  │                                  ▼
+  └──── recovery lasts 10 min ─── RECOVERY
+                  ▲                  │
+                  └── volatility >= 50% ┘
+```
+
+The full example lives in [`examples/volatility-shield.clf`](examples/volatility-shield.clf).
+
+## System map
 
 ```mermaid
 flowchart TB
-  subgraph AUTHORING["Strategy authoring and compilation"]
-    CLF["CLF strategy source<br/>examples/*.clf"] --> CLI["Compiler CLI<br/>src/cli.ts"]
-    CLI --> Lexer["Lexer<br/>source to tokens"]
-    Lexer --> Parser["Parser<br/>tokens to AST"]
-    Parser --> Semantics["Semantic analysis<br/>AST to validated IR"]
-    Semantics --> Optimizer["Optimizer<br/>optional IR simplification"]
-    Optimizer --> Encoder["RuleProgram backend<br/>bytecode and deterministic hash"]
+  subgraph AUTHORING["01 · Author and compile"]
+    CLF["CLF strategy<br/>examples/*.clf"] --> CLI["Compiler CLI<br/>src/cli.ts"]
+    CLI --> LEX["Lexer"] --> PARSE["Parser"] --> SEM["Semantic analysis"]
+    SEM --> OPT["Optimizer"] --> ENCODE["RuleProgram backend<br/>bytecode + deterministic hash"]
   end
 
-  subgraph SHARED["Shared on-chain strategy runtime"]
-    Maker["Maker or deployment script"]
-    Validator["StrategyValidator<br/>token, bounds, and program checks"]
-    Registry["ConditionalLiquidityRegistry<br/>strategy definitions, rule bytes,<br/>runtime state, activation, authority"]
-    Oracle["MarketStateProvider<br/>current market snapshot"]
-    Engine["ConditionalLiquidityEngine<br/>preview and poke"]
-    Rules["RuleEngineLib and RuleProgram<br/>pure state transition and config"]
-
-    Maker -->|"register order and rule program"| Registry
-    Encoder -->|"compiled rule bytes"| Registry
-    Registry -->|"validate inputs"| Validator
-    Registry -->|"read state and rules"| Engine
-    Oracle -->|"market state"| Engine
-    Engine -->|"evaluate"| Rules
-    Rules -->|"next state and liquidity config"| Engine
-    Engine -->|"commitState: engine only"| Registry
+  subgraph RUNTIME["02 · Shared strategy runtime"]
+    MAKER["Maker / deployer"] --> REG["ConditionalLiquidityRegistry<br/>definitions · bytecode · state · activation"]
+    ENCODE -->|"compiled rules"| REG
+    REG --> VALID["StrategyValidator<br/>token pair · bounds · program"]
+    REG --> ENGINE["ConditionalLiquidityEngine<br/>preview · poke"]
+    MARKET["MarketStateProvider"] -->|"market snapshot"| ENGINE
+    ENGINE --> RULES["RuleProgram + RuleEngineLib<br/>deterministic state transition"]
+    RULES -->|"new mode · liquidity · spread"| ENGINE
+    ENGINE -->|"commitState: engine authority only"| REG
   end
 
-  subgraph EXECUTION["Execution backends"]
-    subgraph V4["Uniswap v4 backend"]
-      Caller["Swap caller"] --> PoolManager["Uniswap v4 PoolManager"]
-      PoolManager -->|"beforeSwap callback"| Hook["ConditionalLiquidityHook<br/>validate cap and return fee override"]
-      Hook -. "uses pool-to-strategy binding" .-> Adapter["HookStrategyAdapter<br/>pool ID, strategy ID, side limits"]
-      Hook -->|"active state and prior mode"| Registry
-      Hook -->|"advance strategy with poke"| Engine
-      Hook -->|"allow, revert over-cap swap,<br/>or return dynamic-fee override"| PoolManager
+  subgraph BACKENDS["03 · Two execution backends, one strategy"]
+    subgraph V4["Uniswap v4"]
+      TRADER["Swap caller"] --> PM["PoolManager"]
+      PM -->|"beforeSwap"| HOOK["ConditionalLiquidityHook<br/>cap check · dynamic fee override"]
+      HOOK -. "pool ID ↔ strategy ID" .-> ADAPTER["HookStrategyAdapter<br/>pool binding · token-side limits"]
+      HOOK -->|"read active strategy"| REG
+      HOOK -->|"advance with poke"| ENGINE
+      HOOK -->|"allow swap or revert"| PM
     end
 
-    subgraph SWAPVM["1inch Aqua and SwapVM backend"]
-      Aqua["Aqua-backed order"] --> VM["SwapVM execution"]
-      VM --> Balances["DynamicBalances<br/>load order balances"]
-      Balances --> Curve["XYCSwap<br/>calculate trade amounts"]
-      Curve --> Extruction["ConditionalLiquidityExtruction<br/>enforce cap and spread"]
-      Extruction -->|"quote uses preview;<br/>swap uses poke"| Engine
-      Extruction -->|"updated registers or revert"| VM
+    subgraph AQUA["1inch Aqua / SwapVM (optional)"]
+      ORDER["Aqua-backed order"] --> VM["SwapVM"]
+      VM --> BAL["DynamicBalances"] --> CURVE["XYCSwap"]
+      CURVE --> EXT["ConditionalLiquidityExtruction<br/>cap check · spread adjustment"]
+      EXT -->|"quote: preview · swap: poke"| ENGINE
+      EXT -->|"updated registers or revert"| VM
     end
   end
 
-  subgraph APP["Wallet app and verification"]
-    Browser["Vite dashboard<br/>web/main.ts and viem"]
-    Wallet["Injected EIP-1193 wallet<br/>Sepolia signer"]
-    RPC["Sepolia JSON-RPC"]
-    SwapTest["PoolSwapTest helper<br/>demo/test router"]
-    Tokens["ERC-20 tokens"]
-    Browser -->|"read pool and strategy state"| RPC
-    RPC --> Hook
-    RPC --> Tokens
-    Browser <-->|"connect and sign"| Wallet
-    Wallet -->|"approve tokens and submit swap"| SwapTest
-    SwapTest --> PoolManager
-    Vitest["Vitest<br/>compiler and golden tests"] --> Encoder
-    Foundry["Foundry<br/>unit and integration tests"] --> Engine
-    Reference["Python reference engine"] --> Vectors["Differential vectors"]
-    Vectors -. "compare behavior" .-> Rules
+  subgraph APPTEST["04 · App and verification"]
+    UI["Vite dashboard<br/>TypeScript + viem"] <-->|"read state via RPC"| RPC["Sepolia JSON-RPC"]
+    UI <-->|"connect · approve · sign"| WALLET["Injected EIP-1193 wallet"]
+    WALLET --> SWAPTEST["PoolSwapTest helper<br/>demo only"] --> PM
+    TOKENS["ERC-20 tokens"] <-->|"balances and allowances"| RPC
+    RPC --> HOOK
+    VITEST["Vitest\ncompiler + golden tests"] -.-> ENCODE
+    FOUNDRY["Foundry\nunit + integration tests"] -.-> ENGINE
+    PYTHON["Python reference engine"] -. "differential vectors" .-> RULES
   end
 ```
 
-**Uniswap v4 is the primary execution venue and focus of this repository.** The 1inch Aqua/SwapVM
-backend is an additional integration that reuses the same strategy engine; it is not required to
-build, test, or use the Uniswap hook.
+### What happens on a Uniswap swap?
 
-## Uniswap v4 integration
+1. The caller routes a swap through the v4 `PoolManager`.
+2. The manager invokes `ConditionalLiquidityHook.beforeSwap`.
+3. The hook resolves the pool’s strategy and advances it through the shared engine.
+4. The hook rejects a trade that exceeds the current input- or output-side cap.
+5. If allowed, it returns a dynamic-fee override for dynamic-fee pools; it does not alter swap deltas.
 
-The Uniswap path uses the real v4 `PoolManager` and a `BaseHook` implementation:
+The hook enables only the `beforeSwap` permission. See the [implementation notes](docs/uniswap-v4.md)
+for the design details.
 
-1. Register a strategy and bind it to an initialized pool using the hook.
-2. On each swap, `beforeSwap` advances the strategy state through the shared engine.
-3. The hook rejects swaps above the current liquidity cap and returns a dynamic-fee override when
-   the pool uses dynamic fees.
-4. Strategy transitions, caps, and spread are emitted as hook events.
+## Get moving
 
-The hook enables **only** the `beforeSwap` permission and does not use custom accounting or modify
-swap deltas.
+### Requirements
 
-### Start here in the code
+- Node.js 20 or newer and npm
+- Foundry (`forge`); `anvil` is useful for local EVM work
+- Git and internet access for the pinned npm dependencies
+- Python 3 only if regenerating differential vectors
 
-- [`ConditionalLiquidityHook`](contracts/uniswap/ConditionalLiquidityHook.sol#L46) — Uniswap v4
-  hook, with permission declaration at
-  [`getHookPermissions`](contracts/uniswap/ConditionalLiquidityHook.sol#L60), pool registration at
-  [`registerPoolStrategy`](contracts/uniswap/ConditionalLiquidityHook.sol#L82), and swap
-  enforcement in
-  [`_beforeSwap`](contracts/uniswap/ConditionalLiquidityHook.sol#L90).
-- [`HookStrategyAdapter`](contracts/uniswap/HookStrategyAdapter.sol#L23) — associates a v4 pool
-  with a strategy, validates the maker/tokens, and exposes strategy and effective-liquidity reads.
-- [`UniswapConditionalLiquidityTest`](test/integration/UniswapConditionalLiquidity.t.sol#L14) —
-  integration tests using the project’s real Uniswap v4 execution fixture, covering valid swaps,
-  defensive liquidity caps, rejected oversized swaps, and the full recovery cycle.
-- [`UniswapMainnetForkTest`](test/fork/UniswapMainnetFork.t.sol#L98) — optional checks against
-  Ethereum mainnet’s deployed v4 `PoolManager`; requires `RPC_URL`.
-- [Uniswap v4 design and implementation notes](docs/uniswap-v4.md) — architecture, design choices,
-  setup, and known limitations.
-- [FEEDBACK.md](FEEDBACK.md) — Uniswap developer feedback for the hackathon submission.
+### Compile and test
 
-## Project layout
-
-- `contracts/uniswap/` — Uniswap v4 hook and pool/strategy adapter.
-- `contracts/core/`, `contracts/engine/`, `contracts/libraries/` — strategy registry, runtime
-  engine, and shared rule evaluation used by the hook.
-- `src/compiler/` — CLF strategy-language compiler.
-- `contracts/swapvm/` — optional 1inch SwapVM integration.
-- `test/integration/`, `test/unit/`, `test/fork/` — local, unit, and optional fork tests.
-- `examples/` — sample `.clf` strategies.
-
-## Requirements
-
-- Node.js 20 or newer and npm.
-- [Foundry](https://book.getfoundry.sh/) (`forge`); `anvil` is useful for local deployment.
-- Git and internet access to install the pinned npm dependencies, including GitHub dependencies.
-- Python 3 is only needed to regenerate differential-test vectors (`python sim/generate_vectors.py`);
-  the script uses the standard library only.
-
-## Build, compile, and test
-
-From the repository root:
-
-```powershell
+```sh
 npm ci
-npm run build
+forge build --skip test
 npm run compile -- examples/volatility-shield.clf
-npm run test:all
-```
-
-Additional commands:
-
-```powershell
-npm run typecheck
 npm run test:compiler
-npm test
 ```
 
-## Web app
+`forge build --skip test` builds the production/script path without the test-only PoolManager
+artifact, which requires a separate Solidity compiler version. Run the full Foundry suite with
+`forge test` when its required compiler is available. `npm run test:all` runs both Foundry and
+compiler tests.
 
-The wallet-connected Uniswap v4 dashboard is served locally with Vite:
+### Launch the dashboard
 
-```powershell
+```sh
 npm run web:dev
 ```
 
-Open the local URL printed by Vite. Connect an injected EIP-1193 wallet (such as MetaMask) and
-switch it to **Sepolia**. Open **Pool settings** and enter the deployed hook, PoolManager,
-PoolSwapTest helper, and sorted token addresses. The app reads the strategy state and enforces the
-displayed input-side cap before simulating a swap. Token approvals and swaps are signed by the
-connected wallet; the website never accepts or stores private keys. Settings (including an optional
-RPC URL) are saved to this browser's local storage.
+Connect an injected wallet such as MetaMask and switch it to **Sepolia**. Configure the deployed
+hook, PoolManager, PoolSwapTest helper, and sorted token addresses. The dashboard reads strategy
+state over JSON-RPC and the wallet signs approvals and swaps. It never asks for a private key.
 
-The swap control uses Uniswap v4's `PoolSwapTest` test helper from the pinned `v4-core` dependency,
-not the production Universal Router. Use this testnet app only with test tokens.
+The swap path uses Uniswap’s `PoolSwapTest` helper, not the production Universal Router. This is a
+testnet demonstration; use test tokens only.
 
-## Sepolia demo deployment
+## Deploy to Sepolia
 
-Install Foundry and fund a **fresh, dedicated Sepolia test account** with test ETH. Import its key
-into Foundry's local encrypted keystore (do not paste a private key into chat, source code, or the
-website):
+Use a fresh, dedicated test wallet, fund it with Sepolia test ETH, and import its key into Foundry’s
+local encrypted keystore. Type secrets only into the local terminal; never commit them or enter them
+in the web app.
 
-```powershell
-cast wallet import sepolia-demo
-$env:SEPOLIA_RPC_URL = "https://your-sepolia-rpc"
-forge script script/DeployUniswapHook.s.sol:DeployUniswapHook --rpc-url $env:SEPOLIA_RPC_URL --account sepolia-demo --broadcast
+```sh
+cast wallet import sepolia-deploy --interactive
+export SEPOLIA_RPC_URL="https://your-sepolia-rpc"
 ```
 
-### Minimal deployment with an existing PoolManager
+### Full demo
 
-Use `script/DeployUniswapHookMinimal.s.sol` when deploying against an existing PoolManager and
-already-deployed tokens and market-state provider. Set `POOL_MANAGER`, `TOKEN0`, `TOKEN1`,
-`MARKET_STATE_PROVIDER`, and the two base-liquidity limits (raw token units) in `.env`. The token
-addresses must be sorted (`TOKEN0 < TOKEN1`). This deploys the validator, registry, engine, and hook,
-then initializes a new hook-enabled pool and registers the sample strategy. It does not deploy a
-PoolManager, tokens, test routers, or liquidity. Add liquidity separately, and ensure the market
-state provider can return state for the printed strategy ID.
+The full script deploys demo tokens, a mock market-state provider, the strategy contracts, a new
+hook-enabled pool, and demo liquidity. If `POOL_MANAGER` is unset, it also deploys the pinned
+PoolManager artifact; that path requires the matching compiler to be installed.
 
-The legacy PoolManager compiler artifact comes from an unreferenced test-only helper. Exclude it
-with `--skip test` rather than deleting or moving the test helper:
+```sh
+forge script script/DeployUniswapHook.s.sol:DeployUniswapHook \
+  --rpc-url "$SEPOLIA_RPC_URL" \
+  --account sepolia-deploy \
+  --broadcast
+```
 
-```powershell
+For an existing PoolManager, set `POOL_MANAGER` and build/run with `--skip test` to avoid compiling
+the isolated test-only PoolManager artifact:
+
+```sh
+export POOL_MANAGER="0xYourSepoliaPoolManager"
 forge build --skip test
-forge script script/DeployUniswapHookMinimal.s.sol:DeployUniswapHookMinimal --rpc-url $env:SEPOLIA_RPC_URL --account sepolia-demo --broadcast --skip test
+forge script script/DeployUniswapHook.s.sol:DeployUniswapHook \
+  --rpc-url "$SEPOLIA_RPC_URL" \
+  --account sepolia-deploy \
+  --broadcast \
+  --skip test
 ```
 
-The deployment logs the hook, PoolManager, PoolSwapTest, tokens, pool ID, and strategy ID. If
-`POOL_MANAGER` is unset, the script deploys the pinned Uniswap v4 `PoolManager` itself to create an
-isolated, self-contained Sepolia demo pool; set `POOL_MANAGER` only when intentionally targeting a
-verified, compatible existing v4 manager. This is not a deployment to a canonical Uniswap-hosted
-Sepolia pool. Paste the printed addresses into the web app's pool settings.
+### Minimal existing-infrastructure deploy
 
-Build the static site for hosting with `npm run web:build`; output is written to `dist/`.
+[`DeployUniswapHookMinimal.s.sol`](script/DeployUniswapHookMinimal.s.sol) deploys the validator,
+registry, engine, and hook against existing infrastructure. Configure these values in `.env`:
 
-## Optional mainnet fork tests
+| Variable | Meaning |
+| --- | --- |
+| `POOL_MANAGER` | Deployed compatible Uniswap v4 PoolManager |
+| `TOKEN0`, `TOKEN1` | Deployed ERC-20s, sorted so `TOKEN0 < TOKEN1` |
+| `MARKET_STATE_PROVIDER` | Deployed provider that serves the new strategy ID |
+| `BASE_LIQUIDITY0`, `BASE_LIQUIDITY1` | Per-side ceilings in raw token units |
+| `INITIAL_SQRT_PRICE_X96` | Optional initial price; defaults to 1:1 |
 
-Set `RPC_URL` in `.env` (see [.env.example](.env.example)) to run the fork suites. Without an RPC
-URL, fork tests skip; local build and test commands do not need one.
+This initializes a new hook-enabled pool and registers the sample strategy. It does not deploy the
+manager, tokens, provider, test router, or liquidity. Add liquidity separately.
 
-```powershell
-npm run test:fork
-npm run test:fork:aqua
+```sh
+forge build --skip test
+forge script script/DeployUniswapHookMinimal.s.sol:DeployUniswapHookMinimal \
+  --rpc-url "$SEPOLIA_RPC_URL" \
+  --account sepolia-deploy \
+  --broadcast \
+  --skip test
 ```
 
-`FORK_BLOCK` is optional and requires an archive-capable RPC if set. Free public endpoints may only
-support forking the latest block.
+## Inside the repository
 
-## Deployment
+| Path | Responsibility |
+| --- | --- |
+| `src/compiler/` | CLF lexer, parser, semantics, optimizer, bytecode backend |
+| `contracts/core/` | Strategy registry, validation, shared types |
+| `contracts/engine/` | Stateful strategy evaluation shell |
+| `contracts/libraries/` | Rule bytecode, pure rule evaluation, fixed-point math |
+| `contracts/uniswap/` | Uniswap v4 hook and pool/strategy adapter |
+| `contracts/swapvm/` | Optional 1inch SwapVM integration |
+| `web/` | Wallet-connected Sepolia dashboard |
+| `test/` | Unit, integration, differential, fork, gas, compiler tests |
+| `sim/` | Python reference engine and vector generator |
+| `docs/` | Integration and design notes |
 
-Foundry deployment scripts are in [`script/`](script/). The Uniswap v4 deployment example is
-[`DeployUniswapHook.s.sol`](script/DeployUniswapHook.s.sol); it deploys a demo pool, hook, strategy,
-and seeded liquidity. A local Anvil chain can be used without a mainnet RPC. Broadcasting to a
-remote chain requires an RPC endpoint and a funded deployment account. Keep deployment keys private
-and out of `.env.example` and version control.
+## Boundaries, plainly stated
 
-## Scope and limitations
-
-The current hook uses maker-declared base-liquidity ceilings rather than deriving caps from live
-pool reserves. The deploy script uses a mock market-state provider as a demonstration; production
-use needs a trusted market-state provider. Pool-to-strategy binding is immutable in this MVP. See
-the [Uniswap v4 design notes](docs/uniswap-v4.md) for details.
+- The example deployment uses a mock market-state provider; production needs a trusted provider.
+- Liquidity ceilings are maker-declared, not derived from live pool reserves.
+- Pool-to-strategy binding is immutable in this MVP.
+- The optional Aqua/SwapVM path and the Uniswap path share strategy logic, not execution plumbing.
+- Fork tests need `RPC_URL`; `FORK_BLOCK` is optional and may require an archive endpoint.
 
 ## License
 
