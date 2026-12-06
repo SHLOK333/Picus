@@ -14,6 +14,7 @@ import { LPFeeLibrary } from "@uniswap/v4-core/src/libraries/LPFeeLibrary.sol";
 import { TickMath } from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import { ModifyLiquidityParams } from "@uniswap/v4-core/src/types/PoolOperation.sol";
 import { PoolModifyLiquidityTest } from "@uniswap/v4-core/src/test/PoolModifyLiquidityTest.sol";
+import { PoolSwapTest } from "@uniswap/v4-core/src/test/PoolSwapTest.sol";
 
 import { HookMiner } from "@uniswap/v4-periphery/src/utils/HookMiner.sol";
 
@@ -54,10 +55,16 @@ contract DeployUniswapHook is Script {
     {
         address owner = vm.envOr("OWNER", msg.sender);
         address maker = vm.envOr("MAKER", msg.sender);
+        require(owner == msg.sender, "OWNER must match the broadcast signer");
+        require(maker == msg.sender, "MAKER must match the broadcast signer");
 
         vm.startBroadcast();
 
-        manager = IPoolManager(vm.deployCode("PoolManager.sol:PoolManager", abi.encode(owner)));
+        string memory configuredManagerText = vm.envOr("POOL_MANAGER", string(""));
+        address configuredManager = bytes(configuredManagerText).length == 0 ? address(0) : vm.parseAddress(configuredManagerText);
+        manager = configuredManager == address(0)
+            ? IPoolManager(vm.deployCode("PoolManager.sol:PoolManager", abi.encode(owner)))
+            : IPoolManager(configuredManager);
 
         MockERC20 a = new MockERC20("Demo Token A", "DTA", 18);
         MockERC20 b = new MockERC20("Demo Token B", "DTB", 18);
@@ -105,6 +112,7 @@ contract DeployUniswapHook is Script {
         MockERC20(token0).mint(maker, type(uint128).max);
         MockERC20(token1).mint(maker, type(uint128).max);
         PoolModifyLiquidityTest lpRouter = new PoolModifyLiquidityTest(manager);
+        PoolSwapTest swapRouter = new PoolSwapTest(manager);
         MockERC20(token0).approve(address(lpRouter), type(uint256).max);
         MockERC20(token1).approve(address(lpRouter), type(uint256).max);
         lpRouter.modifyLiquidity(
@@ -123,6 +131,7 @@ contract DeployUniswapHook is Script {
         vm.stopBroadcast();
 
         console.log("PoolManager: ", address(manager));
+        console.log("PoolSwapTest:", address(swapRouter));
         console.log("Hook:        ", address(hook));
         console.log("PoolId:");
         console.logBytes32(PoolId.unwrap(poolId));
